@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from app.db import db
 from app.services.common import now, row_dict
 from app.services import thermal as th
+from app.services import admit as am
 
 router = APIRouter()
 
@@ -43,6 +44,10 @@ class InflightIn(BaseModel):
 class InflightFinishIn(BaseModel):
     id: int
     success: bool = True
+
+
+class ModeIn(BaseModel):
+    arbitration_mode: str
 
 
 @router.get("/探温")
@@ -92,35 +97,74 @@ def do_write(body: WriteIn):
     with db() as conn:
         bid = th.active_board_id(conn)
         tier = th.get_tier(conn, bid)
-        left, _cap = th.get_budget(conn, bid)
-        rules = th.get_rules(conn)
-        cost = int(rules["write_cost"]) if rules else 5
-        result = "成功"
-        if tier == "停写":
-            result = "失败:停写档"
-        elif tier == "只读":
-            result = "失败:只读档拒写"
-        elif left < cost:
-            result = "失败:预算不足"
-        else:
-            left2 = left - cost
-            conn.execute(
-                "UPDATE budget SET points_left=? WHERE board_id=?", (left2, bid)
-            )
-            conn.execute(
-                "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
-                "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
-                (bid, "样本", body.payload),
-            )
-            left = left2
+        try:
+            decision = am.admit_write(conn, bid, tier, body.payload, am.SOURCE_WRITE)
+        except am.MissingPage as exc:
+            raise HTTPException(500, str(exc))
+        # write_log 保留兼容；budget_after 与演算册写后余量同值
         conn.execute(
             "INSERT INTO write_log(board_id, payload, result, tier_seen, budget_after, at) "
             "VALUES (?,?,?,?,?,?)",
-            (bid, body.payload, result, tier, left if result.startswith("成功") else left, now()),
+            (bid, body.payload, decision["结果"], tier, decision["写后余量"], now()),
         )
-        th.add_event(conn, bid, "许写", f"{result}|{body.payload}")
+        th.add_event(conn, bid, "许写", f"{decision['结果']}|{decision['听法']}|{body.payload}")
         th.refresh_verify(conn, bid)
-        return {"结果": result, "档位": tier, "预算余": left}
+        return {
+            "结果": decision["结果"],
+            "听法": decision["听法"],
+            "袋": decision["袋"],
+            "档位": tier,
+            "写前余量": decision["写前余量"],
+            "扣点": decision["扣点"],
+            "写后余量": decision["写后余量"],
+            "预算余": decision["写后余量"],
+            "落点改": decision["落点改"],
+            "落点前": decision["落点前"],
+            "落点后": decision["落点后"],
+            "册id": decision["册id"],
+        }
+
+
+@router.get("/听法")
+def get_arbitration():
+    with db() as conn:
+        try:
+            mode = am.get_mode(conn)
+        except am.MissingPage as exc:
+            raise HTTPException(500, str(exc))
+        left, cap = th.get_budget(conn, th.active_board_id(conn))
+        rules = th.get_rules(conn)
+        cost = int(rules["write_cost"]) if rules else 0
+        return {
+            "听法": mode,
+            "可选": list(am.ARBITRATION_MODES),
+            "当前余量": left,
+            "温规扣点": cost,
+            "余量大于0": left > 0,
+            "余量够扣点": left >= cost,
+            "穿零区": 0 < left < cost,
+        }
+
+
+@router.post("/听法")
+def set_arbitration(body: ModeIn):
+    with db() as conn:
+        try:
+            mode = am.set_mode(conn, body.arbitration_mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        bid = th.active_board_id(conn)
+        th.add_event(conn, bid, "改听法", mode)
+        th.refresh_verify(conn, bid)
+        return {"听法": mode}
+
+
+@router.get("/演算册")
+def get_ledger(bag: str | None = None, limit: int = 100):
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        rows = am.list_ledger(conn, board_id=bid, bag=bag, limit=limit)
+        return {"板芯": bid, "册": rows, "三袋": [am.BAG_ADMIT, am.BAG_VOID, am.BAG_RESET]}
 
 
 @router.get("/负载")
@@ -207,19 +251,38 @@ def get_budget():
     with db() as conn:
         bid = th.active_board_id(conn)
         left, cap = th.get_budget(conn, bid)
-        return {"板芯": bid, "余量": left, "上限": cap}
+        rules = th.get_rules(conn)
+        cost = int(rules["write_cost"]) if rules else 0
+        try:
+            mode = am.get_mode(conn)
+        except am.MissingPage as exc:
+            raise HTTPException(500, str(exc))
+        return {
+            "板芯": bid,
+            "余量": left,
+            "上限": cap,
+            "温规扣点": cost,
+            "听法": mode,
+            "余量大于0": left > 0,
+            "余量够扣点": left >= cost,
+            "穿零区": 0 < left < cost,
+        }
 
 
 @router.post("/预算/重置")
 def reset_budget():
     with db() as conn:
         bid = th.active_board_id(conn)
-        row = conn.execute("SELECT points_cap FROM budget WHERE board_id=?", (bid,)).fetchone()
+        row = conn.execute("SELECT points_left, points_cap FROM budget WHERE board_id=?", (bid,)).fetchone()
+        if not row:
+            raise HTTPException(500, "缺预算页：对拍先红")
+        before = int(row["points_left"])
         cap = int(row["points_cap"])
         conn.execute("UPDATE budget SET points_left=? WHERE board_id=?", (cap, bid))
-        th.add_event(conn, bid, "预算重置", str(cap))
+        am.record_reset(conn, bid, before, cap)
+        th.add_event(conn, bid, "预算重置", f"{before}->{cap}")
         th.refresh_verify(conn, bid)
-        return {"余量": cap, "上限": cap}
+        return {"余量": cap, "上限": cap, "写前余量": before, "袋": am.BAG_RESET}
 
 
 @router.get("/板芯")
@@ -324,35 +387,40 @@ def inflight_finish(body: InflightFinishIn):
         if row["state"] != "在途":
             raise HTTPException(400, "非在途")
         tier_now = th.get_tier(conn, bid)
-        if body.success:
-            # complete under current tier rules via write path semantics
-            left, _ = th.get_budget(conn, bid)
-            rules = th.get_rules(conn)
-            cost = int(rules["write_cost"])
-            if tier_now in ("只读", "停写"):
-                state = "失败收口"
-                detail = f"现档{tier_now}"
-            elif left < cost:
-                state = "失败收口"
-                detail = "预算不足"
+        try:
+            if body.success:
+                # 成功收口与普通许写同一裁决口：听法一致、四格入册、袋分类一致
+                decision = am.admit_write(
+                    conn, bid, tier_now, row["payload"], am.SOURCE_HALF_FINISH
+                )
+                state = "成功收口" if decision["落点改"] else "失败收口"
+                detail = (
+                    f"{decision['结果']}|起档{row['tier_at_start']}|现档{tier_now}"
+                    f"|写前{decision['写前余量']}|扣点{decision['扣点']}"
+                    f"|写后{decision['写后余量']}|{decision['袋']}"
+                )
             else:
-                conn.execute(
-                    "UPDATE budget SET points_left=? WHERE board_id=?", (left - cost, bid)
-                )
-                conn.execute(
-                    "INSERT INTO store_kv(board_id, key, value) VALUES (?,?,?) "
-                    "ON CONFLICT(board_id, key) DO UPDATE SET value=excluded.value",
-                    (bid, "样本", row["payload"]),
-                )
-                state = "成功收口"
-                detail = f"起档{row['tier_at_start']}|现档{tier_now}"
-        else:
-            state = "回退"
-            detail = "主动失败"
+                # 半截失败回退：预算与落点同回写前，只留作废条
+                am.record_rollback(conn, bid, tier_now, row["payload"])
+                state = "回退"
+                detail = "主动失败:预算落点同回"
+        except am.MissingPage as exc:
+            raise HTTPException(500, str(exc))
         conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
         th.add_event(conn, bid, "半烫收口", f"{state}|{detail}")
         th.refresh_verify(conn, bid)
-        return {"状态": state, "说明": detail, "现档": tier_now}
+        if body.success:
+            return {
+                "状态": state,
+                "说明": detail,
+                "现档": tier_now,
+                "听法": decision["听法"],
+                "袋": decision["袋"],
+                "写前余量": decision["写前余量"],
+                "扣点": decision["扣点"],
+                "写后余量": decision["写后余量"],
+            }
+        return {"状态": state, "说明": detail, "现档": tier_now, "袋": am.BAG_VOID}
 
 
 @router.get("/烫核")

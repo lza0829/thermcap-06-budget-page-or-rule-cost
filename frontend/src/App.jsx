@@ -12,6 +12,7 @@ import Trail from "./pages/Trail";
 import Half from "./pages/Half";
 import Verify from "./pages/Verify";
 import Force from "./pages/Force";
+import Ledger from "./pages/Ledger";
 
 const links = [
   ["/", "探温"],
@@ -25,6 +26,7 @@ const links = [
   ["/trail", "烫迹"],
   ["/half", "半烫"],
   ["/verify", "烫核"],
+  ["/ledger", "演算册"],
   ["/force", "急冷"]
 ];
 
@@ -58,6 +60,7 @@ export default function App() {
             <Route path="/trail" element={<Trail />} />
             <Route path="/half" element={<Half />} />
             <Route path="/verify" element={<Verify />} />
+            <Route path="/ledger" element={<Ledger />} />
             <Route path="/force" element={<Force />} />
         </Routes>
       </main>

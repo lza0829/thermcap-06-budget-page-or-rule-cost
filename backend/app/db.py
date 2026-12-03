@@ -26,6 +26,39 @@ def db():
         conn.close()
 
 
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """对旧库做增量迁移；新列与新表幂等创建。"""
+    rule_cols = _column_names(conn, "rules")
+    if "arbitration_mode" not in rule_cols:
+        conn.execute(
+            "ALTER TABLE rules ADD COLUMN arbitration_mode TEXT NOT NULL DEFAULT '温规演算'"
+        )
+    conn.execute(
+        '''
+        CREATE TABLE IF NOT EXISTS admit_ledger (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          bag TEXT NOT NULL,
+          arbitration_mode TEXT NOT NULL,
+          tier_seen TEXT NOT NULL,
+          points_before INTEGER NOT NULL,
+          write_cost INTEGER NOT NULL,
+          points_after INTEGER NOT NULL,
+          result TEXT NOT NULL,
+          landing_before TEXT,
+          landing_after TEXT,
+          payload TEXT NOT NULL DEFAULT '',
+          at TEXT NOT NULL
+        )
+        '''
+    )
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         '''
@@ -64,7 +97,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
           down_celsius REAL NOT NULL,
           cool_seconds INTEGER NOT NULL,
           write_cost INTEGER NOT NULL,
-          frozen TEXT NOT NULL DEFAULT '否'
+          frozen TEXT NOT NULL DEFAULT '否',
+          arbitration_mode TEXT NOT NULL DEFAULT '温规演算'
         );
         CREATE TABLE IF NOT EXISTS write_log (
           id INTEGER PRIMARY KEY,
@@ -111,5 +145,22 @@ def init_schema(conn: sqlite3.Connection) -> None:
           value TEXT NOT NULL,
           PRIMARY KEY(board_id, key)
         );
+        CREATE TABLE IF NOT EXISTS admit_ledger (
+          id INTEGER PRIMARY KEY,
+          board_id INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          bag TEXT NOT NULL,
+          arbitration_mode TEXT NOT NULL,
+          tier_seen TEXT NOT NULL,
+          points_before INTEGER NOT NULL,
+          write_cost INTEGER NOT NULL,
+          points_after INTEGER NOT NULL,
+          result TEXT NOT NULL,
+          landing_before TEXT,
+          landing_after TEXT,
+          payload TEXT NOT NULL DEFAULT '',
+          at TEXT NOT NULL
+        );
         '''
     )
+    migrate(conn)

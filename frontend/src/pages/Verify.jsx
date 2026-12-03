@@ -9,12 +9,13 @@ export default function Verify() {
   return (
     <div>
       <h1>烫核</h1>
-      <p className="lead">探温、档位、预算、冷却投影放在一屏。听册还是听实测，题面再钉。</p>
+      <p className="lead">探温、档位、预算、扣点与听法投影放在一屏。烫核只旁读，不得用投影替代许写裁决；裁决只认许写页所选听法。</p>
       {err && <div className="err">{err}</div>}
       <div className="grid">
         <div className="card"><h2>档位</h2><div className="metric">{data?.档位 ?? "-"}</div></div>
         <div className="card"><h2>最高℃</h2><div className="metric">{data?.最高?.toFixed?.(1) ?? "-"}</div></div>
         <div className="card"><h2>预算</h2><div className="metric">{data?.预算 ? `${data.预算[0]}/${data.预算[1]}` : "-"}</div></div>
+        <div className="card"><h2>投影听法（旁读）</h2><div className="metric" style={{ fontSize: 18 }}>{(data?.投影?.[0]?.projection.match(/听法=([^;]+)/) || [])[1] ?? "-"}</div></div>
       </div>
       <div className="card" style={{ marginTop: 12 }}>
         <h2>投影</h2>

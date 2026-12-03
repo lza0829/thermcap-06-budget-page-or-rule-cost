@@ -55,7 +55,15 @@ def refresh_verify(conn: sqlite3.Connection, board_id: int) -> None:
     left, cap = get_budget(conn, board_id)
     c = max_probe_c(conn, board_id)
     cool = conn.execute("SELECT remain_sec, forced, fan FROM cool_state WHERE board_id=?", (board_id,)).fetchone()
-    proj = f"档位={tier};探温最高={c:.1f};预算={left}/{cap};冷却秒={cool['remain_sec'] if cool else 0};急冷={cool['forced'] if cool else '否'}"
+    rules = conn.execute("SELECT write_cost, arbitration_mode FROM rules WHERE id=1").fetchone()
+    cost = int(rules["write_cost"]) if rules else 0
+    mode = rules["arbitration_mode"] if rules else "温规演算"
+    gap = "穿零区" if 0 < left < cost else ("够扣" if left >= cost else "见底")
+    proj = (
+        f"档位={tier};探温最高={c:.1f};预算={left}/{cap};扣点={cost};听法={mode};"
+        f"余量判定={gap};冷却秒={cool['remain_sec'] if cool else 0};"
+        f"急冷={cool['forced'] if cool else '否'}"
+    )
     conn.execute("DELETE FROM verify_proj WHERE board_id=?", (board_id,))
     conn.execute(
         "INSERT INTO verify_proj(board_id, kind, projection, at) VALUES (?,?,?,?)",
